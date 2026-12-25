@@ -1,0 +1,2366 @@
+--[[
+	AERO UI · Open / hide: RightShift or the diamond button on the left
+
+	Adding your own items:
+	  local tab = addTab("Name", "🌸", C.Pink, "subtitle")
+	  local br = tab:branch("Branch", "description", true)   -- true = expanded
+	  br:check("Checkbox", false, function(on) end)
+	  br:slider("Slider", 0, 100, 50, "%", function(value) end)
+	  br:segment("Choice", { "A", "B" }, "A", function(name, index) end)
+	  br:colors("Color", { C.Pink, C.Aqua }, function(color) end, C.Pink)
+	  br:number("Number", 10, 0, 100, function(value) end)
+	  br:text("Label", "default")                              -- returns a TextBox, not saved in configs
+	  br:info(function() return "live text" end)
+	  br:keybind("Key", Enum.KeyCode.G, function(key) end)
+	  br:button("Button", function() end)
+	  br:itemList(40, function(name) end)                      -- live list of ticked names
+	Every check, slider, segment, colors, number and keybind is saved in configs
+	automatically under the key "Tab/Branch/Label".
+]]
+
+if getgenv then
+	for _, key in ipairs({ "AeroCamUnload", "AeroLootUnload", "AeroESPUnload", "AeroAimUnload" }) do
+		local fn = getgenv()[key]
+		if fn then pcall(fn) end
+	end
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local StarterGui = game:GetService("StarterGui")
+local HttpService = game:GetService("HttpService")
+
+local LP = Players.LocalPlayer
+local PlayerGui = LP:WaitForChild("PlayerGui")
+
+local BRAND = "AERO"
+local W, H, SIDE = 720, 470, 188
+
+--================================================== THEME
+local C = {
+	Side = Color3.fromRGB(30, 11, 28),
+	Card = Color3.fromRGB(76, 34, 66),
+	CardHi = Color3.fromRGB(104, 50, 90),
+	Off = Color3.fromRGB(128, 76, 112),
+	Text = Color3.fromRGB(255, 241, 249),
+	Muted = Color3.fromRGB(218, 170, 200),
+	Pink = Color3.fromRGB(255, 122, 196),
+	Blush = Color3.fromRGB(255, 192, 225),
+	Lilac = Color3.fromRGB(201, 156, 255),
+	Peach = Color3.fromRGB(255, 176, 146),
+	Aqua = Color3.fromRGB(138, 236, 232),
+	White = Color3.new(1, 1, 1),
+	Lime = Color3.fromRGB(120, 255, 170),
+	Yellow = Color3.fromRGB(255, 226, 90),
+	Red = Color3.fromRGB(255, 70, 110),
+}
+
+local function face(weight)
+	return Font.new("rbxasset://fonts/families/Nunito.json", weight)
+end
+local BODY = face(Enum.FontWeight.SemiBold)
+local BOLD = face(Enum.FontWeight.Bold)
+local BLACK = face(Enum.FontWeight.ExtraBold)
+
+local MID = Vector2.new(0.5, 0.5)
+local CENTER = UDim2.fromScale(0.5, 0.5)
+local ALIGN_CENTER = Enum.TextXAlignment.Center
+local ALIGN_RIGHT = Enum.TextXAlignment.Right
+
+local connections, cleanup, hovered = {}, {}, {}
+local shimmer, sparks = {}, {}
+local function track(connection)
+	table.insert(connections, connection)
+	return connection
+end
+
+--================================================== REGISTRY (config keys)
+-- key -> { get = function() -> JSON-safe value, set = function(value) }
+local registry = {}
+local function register(key, get, set)
+	registry[key] = { get = get, set = set }
+end
+
+local function encodeKey(key)
+	local kind = key.EnumType == Enum.UserInputType and "UserInputType" or "KeyCode"
+	return kind .. ":" .. key.Name
+end
+
+local function decodeKey(value)
+	local kind, name = string.match(tostring(value), "^(%a+):(%w+)$")
+	local enumType
+	if kind == "KeyCode" then
+		enumType = Enum.KeyCode
+	elseif kind == "UserInputType" then
+		enumType = Enum.UserInputType
+	else
+		return nil
+	end
+	local ok, item = pcall(function()
+		return enumType[name]
+	end)
+	if ok and typeof(item) == "EnumItem" then
+		return item
+	end
+	return nil
+end
+
+--================================================== SPRINGS
+local springs = {}
+
+local function split(v)
+	local kind = typeof(v)
+	if kind == "number" then
+		return { v }
+	elseif kind == "UDim2" then
+		return { v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset }
+	end
+	return { v.R, v.G, v.B }
+end
+
+local function join(kind, a)
+	if kind == "number" then
+		return a[1]
+	elseif kind == "UDim2" then
+		return UDim2.new(a[1], a[2], a[3], a[4])
+	end
+	return Color3.new(math.clamp(a[1], 0, 1), math.clamp(a[2], 0, 1), math.clamp(a[3], 0, 1))
+end
+
+-- response: rough duration in seconds; damping: 1 = no bounce, lower = bouncier
+local function spring(obj, prop, goal, response, damping)
+	local list = springs[obj]
+	if not list then
+		list = {}
+		springs[obj] = list
+	end
+	local s = list[prop]
+	if not s then
+		local pos = split(obj[prop])
+		s = { pos = pos, vel = table.create(#pos, 0) }
+		list[prop] = s
+	end
+	s.kind = typeof(goal)
+	s.goal = split(goal)
+	s.w = 2 * math.pi / (response or 0.35)
+	s.z = damping or 1
+end
+
+-- set a value instantly and cancel its spring
+local function set(obj, prop, value)
+	if springs[obj] then
+		springs[obj][prop] = nil
+	end
+	obj[prop] = value
+end
+
+local function stepSprings(dt)
+	for obj, list in pairs(springs) do
+		for prop, s in pairs(list) do
+			local w, z, done = s.w, s.z, true
+			for i = 1, #s.pos do
+				local d, v = s.pos[i] - s.goal[i], s.vel[i]
+				if z < 1 then
+					local wd = w * math.sqrt(1 - z * z)
+					local e = math.exp(-z * w * dt)
+					local c, sn = math.cos(wd * dt), math.sin(wd * dt)
+					local b = (v + z * w * d) / wd
+					d, v = e * (d * c + b * sn), e * (c * (b * wd - z * w * d) - sn * (d * wd + z * w * b))
+				else
+					local e = math.exp(-w * dt)
+					local b = v + w * d
+					d, v = e * (d + b * dt), e * (b - w * (d + b * dt))
+				end
+				s.pos[i], s.vel[i] = s.goal[i] + d, v
+				if math.abs(d) > 0.002 or math.abs(v) > 0.02 then
+					done = false
+				end
+			end
+			obj[prop] = join(s.kind, done and s.goal or s.pos)
+			if done then
+				list[prop] = nil
+			end
+		end
+		if not next(list) then
+			springs[obj] = nil
+		end
+	end
+end
+
+--================================================== BUILDING BLOCKS
+local function new(class, props)
+	local o = Instance.new(class)
+	if o:IsA("GuiObject") then
+		o.BorderSizePixel = 0
+	end
+	local parent = props.Parent
+	props.Parent = nil
+	for k, v in pairs(props) do
+		o[k] = v
+	end
+	o.Parent = parent
+	return o
+end
+
+local function round(o, r) -- no radius = circle
+	new("UICorner", { Parent = o, CornerRadius = r and UDim.new(0, r) or UDim.new(1, 0) })
+	return o
+end
+
+local function stroke(o, color, thickness, alpha)
+	return new("UIStroke", {
+		Parent = o, Color = color, Thickness = thickness, Transparency = alpha,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	})
+end
+
+local function seq(...)
+	local colors, points = { ... }, {}
+	for i, color in ipairs(colors) do
+		points[i] = ColorSequenceKeypoint.new((i - 1) / (#colors - 1), color)
+	end
+	return ColorSequence.new(points)
+end
+
+local function gradient(o, colors, rotation)
+	return new("UIGradient", { Parent = o, Color = colors, Rotation = rotation or 0 })
+end
+
+local function frame(parent, size, pos, color, alpha)
+	return new("Frame", {
+		Parent = parent,
+		Size = size,
+		Position = pos or UDim2.new(),
+		BackgroundColor3 = color or C.White,
+		BackgroundTransparency = alpha or (color and 0 or 1),
+	})
+end
+
+local function centered(o)
+	o.AnchorPoint = MID
+	o.Position = CENTER
+	return o
+end
+
+local function text(parent, str, px, color, font, size, pos, align)
+	return new("TextLabel", {
+		Parent = parent, Text = str, TextSize = px, TextColor3 = color, FontFace = font,
+		Size = size or UDim2.fromScale(1, 1), Position = pos or UDim2.new(),
+		TextXAlignment = align or Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd, BackgroundTransparency = 1,
+	})
+end
+
+local function button(parent, size, pos)
+	local b = new("TextButton", {
+		Parent = parent, Size = size, Position = pos or UDim2.new(),
+		Text = "", AutoButtonColor = false, BackgroundTransparency = 1,
+	})
+	b.MouseEnter:Connect(function()
+		hovered[b] = true
+	end)
+	b.MouseLeave:Connect(function()
+		hovered[b] = nil
+	end)
+	return b
+end
+
+-- iOS-style press: the button dips and springs back
+local function pressable(b)
+	local scale = new("UIScale", { Parent = b })
+	local function release()
+		spring(scale, "Scale", 1, 0.4, 0.5)
+	end
+	b.MouseButton1Down:Connect(function()
+		spring(scale, "Scale", 0.93, 0.18)
+	end)
+	b.MouseButton1Up:Connect(release)
+	b.MouseLeave:Connect(release)
+end
+
+-- soft round glow made of layers (no images)
+local function softGlow(parent, color, px, layers, alpha)
+	local root = frame(parent, UDim2.fromOffset(px, px))
+	root.AnchorPoint = MID
+	local parts = {}
+	for i = 1, layers do
+		parts[i] = round(centered(frame(root, UDim2.fromScale(i / layers, i / layers), nil, color, 1 - alpha)))
+	end
+	return root, parts
+end
+
+local glowPower = 1
+local function ringAlpha(i)
+	return math.clamp(1 - (0.55 - i * 0.085) * glowPower, 0, 1)
+end
+
+-- neon halo around a panel
+local function neon(parent, radius, color)
+	local list = {}
+	for i = 1, 6 do
+		local ring = round(centered(frame(parent, UDim2.new(1, i * 6 - 3, 1, i * 6 - 3))), radius + i * 3)
+		list[i] = stroke(ring, color, 3, ringAlpha(i))
+	end
+	return list
+end
+
+-- logo: shimmering diamond with a sparkle
+local function gem(parent, px)
+	local root = frame(parent, UDim2.fromOffset(px, px))
+	local aura = softGlow(root, C.Pink, px * 1.5, 8, 0.05)
+	aura.Position = CENTER
+	local body = round(centered(frame(root, UDim2.fromScale(0.64, 0.64), nil, C.White)), math.floor(px * 0.14))
+	body.Rotation = 45
+	table.insert(shimmer, gradient(body, seq(C.Pink, C.Lilac, C.Aqua, C.Blush, C.Pink)))
+	stroke(body, C.White, 1.5, 0.25)
+	local facet = round(centered(frame(body, UDim2.fromScale(0.5, 0.5), nil, C.White, 0.6)), math.floor(px * 0.07))
+	stroke(facet, C.White, 1, 0.25)
+	local spark = frame(root, UDim2.fromOffset(px * 0.3, px * 0.3))
+	spark.AnchorPoint, spark.Position = MID, UDim2.fromScale(0.86, 0.14)
+	round(centered(frame(spark, UDim2.new(1, 0, 0, 2), nil, C.White)))
+	round(centered(frame(spark, UDim2.new(0, 2, 1, 0), nil, C.White)))
+	table.insert(sparks, new("UIScale", { Parent = spark }))
+	return root
+end
+
+local function avatar(parent, px, pos)
+	local img = round(new("ImageLabel", {
+		Parent = parent, Size = UDim2.fromOffset(px, px), Position = pos, BackgroundColor3 = C.CardHi,
+	}))
+	stroke(img, C.White, 2, 0.15)
+	task.spawn(function()
+		local ok, url = pcall(Players.GetUserThumbnailAsync, Players, LP.UserId,
+			Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size150x150)
+		if ok then
+			img.Image = url
+		end
+	end)
+end
+
+--================================================== WINDOW
+local function screen(name, order)
+	local old = PlayerGui:FindFirstChild(name)
+	if old then
+		old:Destroy()
+	end
+	return new("ScreenGui", {
+		Name = name, Parent = PlayerGui, DisplayOrder = order, ResetOnSpawn = false,
+		IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	})
+end
+
+local gui = screen("AeroUI", 100)
+local fx = screen("AeroCursorFX", 101)
+fx.Enabled = false
+
+local holder = centered(frame(gui, UDim2.fromOffset(W, H)))
+holder.Visible = false
+local holderScale = new("UIScale", { Parent = holder })
+-- frees the mouse in first-person games while the menu is open
+new("TextButton", { Parent = holder, Modal = true, Text = "", BackgroundTransparency = 1, Size = UDim2.new() })
+
+local rings = neon(holder, 26, C.Pink)
+for _, ring in ipairs(rings) do
+	ring.Transparency = 1
+end
+
+local win = new("CanvasGroup", {
+	Parent = holder, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, GroupTransparency = 1, ZIndex = 2,
+})
+round(win, 26)
+gradient(frame(win, UDim2.fromScale(1, 1), nil, C.White),
+	seq(Color3.fromRGB(66, 26, 58), Color3.fromRGB(34, 14, 44)), 60)
+
+-- colored light blobs drifting across the background
+local blobs = {}
+for i, spec in ipairs({ { C.Pink, 420, 0.2, 0.02 }, { C.Lilac, 360, 0.98, 0.45 }, { C.Aqua, 300, 0.5, 1.08 } }) do
+	blobs[i] = { root = softGlow(win, spec[1], spec[2], 10, 0.018), x = spec[3], y = spec[4] }
+end
+
+local border = round(frame(holder, UDim2.fromScale(1, 1)), 26)
+border.ZIndex = 3
+local borderStroke = stroke(border, C.White, 1.8, 1)
+local borderGradient = gradient(borderStroke, seq(C.Pink, C.Lilac, C.Aqua, C.Pink))
+
+-- sidebar
+local side = frame(win, UDim2.new(0, SIDE, 1, 0), nil, C.Side, 0.3)
+gem(side, 46).Position = UDim2.fromOffset(14, 16)
+local brand = text(side, BRAND, 26, C.White, BLACK, UDim2.fromOffset(110, 28), UDim2.fromOffset(70, 17))
+gradient(brand, seq(C.Blush, C.Pink, C.Lilac))
+text(side, "pink neon", 12, C.Muted, BODY, UDim2.fromOffset(110, 16), UDim2.fromOffset(70, 45))
+
+local nav = frame(side, UDim2.new(1, -20, 0, 320), UDim2.fromOffset(10, 86))
+local pill = round(frame(nav, UDim2.new(1, 0, 0, 34), nil, C.Pink, 0.72), 12)
+local pillStroke = stroke(pill, C.Pink, 1.4, 0.15)
+
+avatar(side, 34, UDim2.new(0, 14, 1, -50))
+text(side, LP.DisplayName, 14, C.Text, BOLD, UDim2.new(1, -62, 0, 18), UDim2.new(0, 56, 1, -51))
+local hint = text(side, "RightShift — hide", 11, C.Muted, BODY, UDim2.new(1, -62, 0, 14), UDim2.new(0, 56, 1, -32))
+
+local content = frame(win, UDim2.new(1, -SIDE, 1, 0), UDim2.fromOffset(SIDE, 0))
+
+--================================================== DRAGGING
+local drag = nil
+local windowGoal = CENTER
+
+local function isPress(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function windowHandle(parent, height)
+	local handle = new("TextButton", {
+		Parent = parent, Size = UDim2.new(1, 0, 0, height), Text = "",
+		AutoButtonColor = false, BackgroundTransparency = 1,
+	})
+	handle.InputBegan:Connect(function(input)
+		if not isPress(input) then
+			return
+		end
+		local start, origin = input.Position, windowGoal
+		drag = {
+			input = input,
+			move = function(p)
+				local delta = p - start
+				windowGoal = origin + UDim2.fromOffset(delta.X, delta.Y)
+				spring(holder, "Position", windowGoal, 0.18)
+			end,
+		}
+	end)
+end
+windowHandle(side, 78)
+windowHandle(content, 72)
+
+local title = text(content, "", 25, C.Text, BLACK, UDim2.new(1, -90, 0, 30), UDim2.fromOffset(22, 16))
+local subtitle = text(content, "", 13, C.Muted, BODY, UDim2.new(1, -90, 0, 18), UDim2.fromOffset(22, 46))
+local close = round(button(content, UDim2.fromOffset(32, 32), UDim2.new(1, -50, 0, 20)))
+close.BackgroundColor3, close.BackgroundTransparency = C.CardHi, 0.2
+close.ZIndex = 2 -- always above the drag area
+text(close, "✕", 14, C.Text, BOLD, nil, nil, ALIGN_CENTER)
+pressable(close)
+
+local area = frame(content, UDim2.new(1, -28, 1, -88), UDim2.fromOffset(16, 76))
+area.ClipsDescendants = true
+
+--================================================== NOTIFICATION "ISLAND"
+local island = round(frame(gui, UDim2.fromOffset(40, 10), nil, C.Side))
+island.AnchorPoint, island.Position = Vector2.new(0.5, 0), UDim2.new(0.5, 0, 0, 14)
+island.Visible, island.ClipsDescendants, island.ZIndex = false, true, 20
+local islandStroke = stroke(island, C.Pink, 1.5, 0.15)
+local islandDot = round(frame(island, UDim2.fromOffset(10, 10), UDim2.new(0, 18, 0.5, -5), C.Pink))
+local islandText = text(island, "", 14, C.Text, BOLD, UDim2.new(1, -52, 1, 0), UDim2.fromOffset(38, 0))
+local toastId = 0
+
+local function notify(message, color)
+	toastId += 1
+	local id = toastId
+	islandText.Text = message
+	islandDot.BackgroundColor3, islandStroke.Color = color, color
+	island.Visible = true
+	spring(island, "Size", UDim2.fromOffset(300, 40), 0.42, 0.65)
+	task.delay(1.8, function()
+		if id ~= toastId then
+			return
+		end
+		spring(island, "Size", UDim2.fromOffset(40, 10), 0.28)
+		task.delay(0.3, function()
+			if id == toastId then
+				island.Visible = false
+			end
+		end)
+	end)
+end
+
+--================================================== NEON CURSOR (glow, trail, ripple; no ring)
+local haloOn, trailOn = true, true
+local cursorTint, accent = nil, C.Pink
+
+local aura, auraParts = softGlow(fx, C.Pink, 150, 12, 0.025)
+local trail = {}
+for i = 1, 7 do
+	local dot = round(frame(fx, UDim2.fromOffset(10 - i, 10 - i), nil, C.Pink, 0.1 + i * 0.11))
+	dot.AnchorPoint = MID
+	trail[i] = { dot = dot, pos = Vector2.zero }
+end
+
+local function paintCursor()
+	local color = cursorTint or accent
+	for _, part in ipairs(auraParts) do
+		spring(part, "BackgroundColor3", color, 0.4)
+	end
+	for _, t in ipairs(trail) do
+		spring(t.dot, "BackgroundColor3", color, 0.4)
+	end
+end
+
+local function ripple()
+	local m = UIS:GetMouseLocation()
+	local wave = round(frame(fx, UDim2.fromOffset(10, 10), UDim2.fromOffset(m.X, m.Y)))
+	wave.AnchorPoint = MID
+	local edge = stroke(wave, cursorTint or accent, 2, 0)
+	spring(wave, "Size", UDim2.fromOffset(62, 62), 0.45)
+	spring(edge, "Transparency", 1, 0.5)
+	task.delay(0.6, function()
+		wave:Destroy()
+	end)
+end
+
+local auraPos = Vector2.zero
+local function follow(from, to, speed, dt)
+	return from:Lerp(to, 1 - math.exp(-speed * dt))
+end
+
+local function stepCursor(dt, active)
+	local m = UIS:GetMouseLocation()
+	fx.Enabled = active and UIS.MouseEnabled
+	if not fx.Enabled then
+		auraPos = m
+		for _, t in ipairs(trail) do
+			t.pos = m
+		end
+		return
+	end
+	auraPos = follow(auraPos, m, 12, dt)
+	aura.Position = UDim2.fromOffset(auraPos.X, auraPos.Y)
+	aura.Visible = haloOn
+	local prev = m
+	for _, t in ipairs(trail) do
+		t.pos = follow(t.pos, prev, 34, dt)
+		t.dot.Position = UDim2.fromOffset(t.pos.X, t.pos.Y)
+		t.dot.Visible = trailOn
+		prev = t.pos
+	end
+end
+
+--================================================== TABS AND BRANCHES
+local tabs, current, capture = {}, nil, nil
+local inputHooks, infos = {}, {}
+local menuKey = Enum.KeyCode.RightShift
+
+local function openTab(tab)
+	if current == tab then
+		return
+	end
+	if current then
+		current.page.Visible = false
+		spring(current.label, "TextColor3", C.Muted, 0.3)
+	end
+	current, accent = tab, tab.accent
+	table.clear(hovered)
+
+	title.Text, subtitle.Text = tab.name, tab.sub
+	set(title, "Position", UDim2.fromOffset(44, 16))
+	spring(title, "Position", UDim2.fromOffset(22, 16), 0.45, 0.65)
+
+	tab.page.Visible = true
+	set(tab.page, "Position", UDim2.fromOffset(0, 40))
+	spring(tab.page, "Position", UDim2.new(), 0.45, 0.75)
+	for i, enter in ipairs(tab.enter) do
+		task.delay((i - 1) * 0.06, enter)
+	end
+
+	spring(tab.label, "TextColor3", C.White, 0.3)
+	spring(pill, "Position", UDim2.fromOffset(0, (tab.index - 1) * 38), 0.4, 0.7)
+	spring(pill, "BackgroundColor3", accent, 0.4)
+	spring(pillStroke, "Color", accent, 0.4)
+	for _, ring in ipairs(rings) do
+		spring(ring, "Color", accent, 0.6)
+	end
+	paintCursor()
+end
+
+local function checkbox(parent, pos, color)
+	local base = round(frame(parent, UDim2.fromOffset(24, 24), pos, C.Off, 0.6), 8)
+	local edge = stroke(base, color, 1.6, 0.35)
+	local fill = round(centered(frame(base, UDim2.fromScale(1, 1), nil, C.White)), 8)
+	gradient(fill, seq(color:Lerp(C.White, 0.35), color), 90)
+	local scale = new("UIScale", { Parent = fill, Scale = 0 })
+	local mark = text(fill, "✓", 17, C.Side, BLACK, nil, nil, ALIGN_CENTER)
+	return function(state) -- "on" | "off" | "partial"
+		local on = state ~= "off"
+		if on then
+			mark.Text = state == "partial" and "–" or "✓"
+		end
+		spring(scale, "Scale", on and 1 or 0, on and 0.38 or 0.22, on and 0.5 or 1)
+		spring(edge, "Transparency", on and 0 or 0.35, 0.25)
+	end
+end
+
+local function addTab(name, emoji, color, sub)
+	local tab = { name = name, accent = color, sub = sub, enter = {}, order = 0, index = #tabs + 1 }
+	tabs[tab.index] = tab
+
+	local navButton = button(nav, UDim2.new(1, 0, 0, 34))
+	navButton.AnchorPoint = MID
+	navButton.Position = UDim2.new(0.5, 0, 0, (tab.index - 1) * 38 + 17)
+	text(navButton, emoji, 17, C.Text, BODY, UDim2.new(0, 30, 1, 0), UDim2.fromOffset(10, 0), ALIGN_CENTER)
+	tab.label = text(navButton, name, 15, C.Muted, BOLD, UDim2.new(1, -52, 1, 0), UDim2.fromOffset(46, 0))
+	pressable(navButton)
+	navButton.Activated:Connect(function()
+		openTab(tab)
+	end)
+
+	local page = new("ScrollingFrame", {
+		Parent = area, Size = UDim2.fromScale(1, 1), Visible = false, BackgroundTransparency = 1,
+		ScrollBarThickness = 3, ScrollBarImageColor3 = color, CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y,
+	})
+	new("UIListLayout", { Parent = page, Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder })
+	new("UIPadding", {
+		Parent = page, PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 14),
+		PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 10),
+	})
+	tab.page = page
+
+	-- collapsible branch with a master checkbox
+	function tab:branch(heading, desc, startOpen)
+		self.order += 1
+		local br = {
+			checks = {}, count = 0, height = 0, open = startOpen == true,
+			path = self.name .. "/" .. heading,
+		}
+
+		local card = round(frame(page, UDim2.new(1, 0, 0, 58), nil, C.Card, 0.42), 18)
+		card.LayoutOrder = self.order
+		local edge = stroke(card, color, 1.2, 0.65)
+
+		local header = button(card, UDim2.new(1, 0, 0, 58))
+		local slide = frame(header, UDim2.fromScale(1, 1))
+		text(slide, heading, 15, C.Text, BOLD, UDim2.new(1, -150, 0, 20), UDim2.fromOffset(52, 10))
+		text(slide, desc or "", 12, C.Muted, BODY, UDim2.new(1, -112, 0, 16), UDim2.fromOffset(52, 31))
+		local counter = text(slide, "", 13, color, BLACK, UDim2.fromOffset(40, 58), UDim2.new(1, -92, 0, 0), ALIGN_RIGHT)
+		local dot = round(frame(header, UDim2.fromOffset(10, 10), UDim2.fromOffset(21, 24), color))
+
+		-- "+" morphs into "−"
+		local minus = round(frame(header, UDim2.fromOffset(14, 2), nil, C.Blush))
+		minus.AnchorPoint, minus.Position = MID, UDim2.new(1, -28, 0, 29)
+		local pole = round(frame(header, UDim2.fromOffset(2, br.open and 0 or 14), nil, C.Blush))
+		pole.AnchorPoint, pole.Position = MID, UDim2.new(1, -28, 0, 29)
+
+		local body = frame(card, UDim2.new(1, 0, 0, 0), UDim2.fromOffset(0, 58))
+		body.ClipsDescendants = true
+		local list = frame(body, UDim2.new(1, -24, 0, 0), UDim2.fromOffset(12, 2))
+		new("UIListLayout", { Parent = list, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder })
+
+		local function resize(animate)
+			local h = br.open and br.height + 12 or 0
+			if animate then
+				local damping = br.open and 0.8 or 1
+				spring(body, "Size", UDim2.new(1, 0, 0, h), 0.4, damping)
+				spring(card, "Size", UDim2.new(1, 0, 0, 58 + h), 0.4, damping)
+			else
+				set(body, "Size", UDim2.new(1, 0, 0, h))
+				set(card, "Size", UDim2.new(1, 0, 0, 58 + h))
+			end
+		end
+
+		local function row(h)
+			br.count += 1
+			br.height += h + (br.count > 1 and 6 or 0)
+			list.Size = UDim2.new(1, -24, 0, br.height)
+			local r = frame(list, UDim2.new(1, 0, 0, h))
+			r.LayoutOrder = br.count
+			resize(false)
+			return r
+		end
+
+		header.Activated:Connect(function()
+			br.open = not br.open
+			spring(pole, "Size", UDim2.fromOffset(2, br.open and 0 or 14), 0.3)
+			resize(true)
+		end)
+		header.MouseEnter:Connect(function()
+			spring(edge, "Transparency", 0.15, 0.25)
+		end)
+		header.MouseLeave:Connect(function()
+			spring(edge, "Transparency", 0.65, 0.4)
+		end)
+
+		-- cascading neon flash when a tab opens
+		table.insert(self.enter, function()
+			set(slide, "Position", UDim2.fromOffset(28, 0))
+			set(edge, "Transparency", 0)
+			spring(slide, "Position", UDim2.new(), 0.45, 0.65)
+			spring(edge, "Transparency", 0.65, 0.9)
+		end)
+
+		local paintMaster
+		local function recount()
+			local on = 0
+			for _, item in ipairs(br.checks) do
+				if item.value then
+					on += 1
+				end
+			end
+			counter.Text = on .. "/" .. #br.checks
+			paintMaster(on == 0 and "off" or (on == #br.checks and "on" or "partial"))
+		end
+
+		local function addMaster()
+			dot.Visible = false
+			local master = button(header, UDim2.fromOffset(40, 40), UDim2.fromOffset(6, 9))
+			paintMaster = checkbox(master, UDim2.fromOffset(8, 8), color)
+			pressable(master)
+			master.Activated:Connect(function()
+				local turnOn = false
+				for _, item in ipairs(br.checks) do
+					turnOn = turnOn or not item.value
+				end
+				for _, item in ipairs(br.checks) do
+					item.set(turnOn, true)
+				end
+				notify(heading .. (turnOn and ": all on" or ": all off"), color)
+			end)
+		end
+
+		function br:check(label, default, callback)
+			if not paintMaster then
+				addMaster()
+			end
+			local r = row(34)
+			local b = round(button(r, UDim2.fromScale(1, 1)), 12)
+			b.BackgroundColor3 = C.CardHi
+			local paint = checkbox(b, UDim2.fromOffset(6, 5), color)
+			local item = { value = default == true }
+			local caption = text(b, label, 14, item.value and C.Text or C.Muted, BODY,
+				UDim2.new(1, -48, 1, 0), UDim2.fromOffset(40, 0))
+
+			function item.set(v, silent)
+				if item.value == v then
+					return
+				end
+				item.value = v
+				paint(v and "on" or "off")
+				spring(caption, "TextColor3", v and C.Text or C.Muted, 0.25)
+				recount()
+				if not silent then
+					notify(label .. (v and " — on" or " — off"), color)
+				end
+				if callback then
+					task.spawn(callback, v)
+				end
+			end
+
+			b.Activated:Connect(function()
+				item.set(not item.value)
+			end)
+			b.MouseEnter:Connect(function()
+				spring(b, "BackgroundTransparency", 0.45, 0.25)
+			end)
+			b.MouseLeave:Connect(function()
+				spring(b, "BackgroundTransparency", 1, 0.4)
+			end)
+			paint(item.value and "on" or "off")
+			table.insert(br.checks, item)
+			recount()
+
+			register(br.path .. "/" .. label,
+				function()
+					return item.value
+				end,
+				function(v)
+					item.set(v == true, true)
+				end)
+			return item
+		end
+
+		function br:slider(label, min, max, default, suffix, callback)
+			local r = row(50)
+			text(r, label, 14, C.Text, BODY, UDim2.new(1, -96, 0, 20), UDim2.fromOffset(8, 0))
+			local shown = text(r, "", 14, color, BLACK, UDim2.fromOffset(80, 20), UDim2.new(1, -88, 0, 0), ALIGN_RIGHT)
+			local rail = round(frame(r, UDim2.new(1, -28, 0, 8), UDim2.fromOffset(14, 31), C.Off, 0.45))
+			local fill = round(frame(rail, UDim2.fromScale(0, 1), nil, C.White))
+			gradient(fill, seq(color, C.Blush))
+			local knob = round(frame(rail, UDim2.fromOffset(18, 18), nil, C.White))
+			knob.AnchorPoint, knob.Position = MID, UDim2.fromScale(0, 0.5)
+			stroke(knob, color, 3, 0.2)
+			local hit = button(r, UDim2.new(1, 0, 0, 28), UDim2.fromOffset(0, 21))
+			local value = math.clamp(default, min, max)
+
+			local function show()
+				local a = (value - min) / (max - min)
+				spring(fill, "Size", UDim2.fromScale(a, 1), 0.22)
+				spring(knob, "Position", UDim2.fromScale(a, 0.5), 0.22)
+				shown.Text = value .. (suffix or "")
+			end
+			local function apply(v)
+				value = v
+				show()
+				if callback then
+					callback(v)
+				end
+			end
+			local function pick(x)
+				local a = math.clamp((x - rail.AbsolutePosition.X) / math.max(rail.AbsoluteSize.X, 1), 0, 1)
+				local v = math.floor(min + a * (max - min) + 0.5)
+				if v ~= value then
+					apply(v)
+				end
+			end
+			hit.InputBegan:Connect(function(input)
+				if not isPress(input) then
+					return
+				end
+				page.ScrollingEnabled = false
+				spring(knob, "Size", UDim2.fromOffset(25, 25), 0.25, 0.5)
+				drag = {
+					input = input,
+					move = function(p)
+						pick(p.X)
+					end,
+					stop = function()
+						page.ScrollingEnabled = true
+						spring(knob, "Size", UDim2.fromOffset(18, 18), 0.35, 0.55)
+					end,
+				}
+				pick(input.Position.X)
+			end)
+			show()
+
+			register(br.path .. "/" .. label,
+				function()
+					return value
+				end,
+				function(v)
+					local n = tonumber(v)
+					if n then
+						apply(math.clamp(math.floor(n + 0.5), min, max))
+					end
+				end)
+		end
+
+		function br:segment(label, options, default, callback)
+			local r = row(56)
+			text(r, label, 14, C.Text, BODY, UDim2.new(1, -16, 0, 20), UDim2.fromOffset(8, 0))
+			local bar = round(frame(r, UDim2.new(1, -16, 0, 30), UDim2.fromOffset(8, 24), C.Side, 0.3), 11)
+			local n = #options
+			local thumb = round(frame(bar, UDim2.new(1 / n, -6, 1, -6), UDim2.fromOffset(3, 3), color), 9)
+			local captions = {}
+			local selectedIndex = 1
+			local function choose(i, silent)
+				selectedIndex = i
+				spring(thumb, "Position", UDim2.new((i - 1) / n, 3, 0, 3), 0.36, 0.72)
+				for j, caption in ipairs(captions) do
+					spring(caption, "TextColor3", j == i and C.Side or C.Muted, 0.25)
+				end
+				if not silent and callback then
+					callback(options[i], i)
+				end
+			end
+			for i, option in ipairs(options) do
+				local b = button(bar, UDim2.fromScale(1 / n, 1), UDim2.fromScale((i - 1) / n, 0))
+				b.ZIndex = 2
+				captions[i] = text(b, option, 13, C.Muted, BOLD, nil, nil, ALIGN_CENTER)
+				b.Activated:Connect(function()
+					choose(i)
+				end)
+			end
+			choose(table.find(options, default) or 1, true)
+
+			register(br.path .. "/" .. label,
+				function()
+					return options[selectedIndex]
+				end,
+				function(v)
+					local i = table.find(options, v)
+					if i then
+						choose(i)
+					end
+				end)
+		end
+
+		function br:colors(label, palette, callback, current)
+			local r = row(58)
+			text(r, label, 14, C.Text, BODY, UDim2.new(1, -16, 0, 20), UDim2.fromOffset(8, 0))
+			local mark = round(frame(r, UDim2.fromOffset(32, 32), UDim2.fromOffset(4, 23)))
+			local markStroke = stroke(mark, C.White, 2, 1)
+			local selected = current
+			local hex = nil
+
+			local function showHex(c)
+				if hex and c then
+					hex.Text = "#" .. c:ToHex():upper()
+				end
+			end
+			local function markPalette(c)
+				for i, swatch in ipairs(palette) do
+					if swatch == c then
+						mark.Position = UDim2.fromOffset(4 + (i - 1) * 40, 23)
+						markStroke.Transparency = 0
+						return
+					end
+				end
+				markStroke.Transparency = 1
+			end
+
+			for i, swatch in ipairs(palette) do
+				local x = 8 + (i - 1) * 40
+				local b = round(button(r, UDim2.fromOffset(24, 24), UDim2.fromOffset(x, 27)))
+				b.BackgroundColor3, b.BackgroundTransparency = swatch, 0
+				pressable(b)
+				b.Activated:Connect(function()
+					selected = swatch
+					spring(mark, "Position", UDim2.fromOffset(x - 4, 23), 0.36, 0.62)
+					spring(markStroke, "Transparency", 0, 0.2)
+					showHex(swatch)
+					if callback then
+						callback(swatch)
+					end
+				end)
+			end
+			markPalette(current)
+
+			if current then
+				hex = round(new("TextBox", {
+					Parent = r, Size = UDim2.fromOffset(92, 26), Position = UDim2.new(1, -100, 0, 0),
+					BackgroundColor3 = C.CardHi, TextColor3 = C.White, FontFace = BOLD, TextSize = 12,
+					ClearTextOnFocus = false,
+				}), 9)
+				showHex(current)
+				hex.FocusLost:Connect(function()
+					local code = string.gsub(hex.Text, "#", "")
+					if #code == 6 and tonumber(code, 16) then
+						local c = Color3.fromHex(code)
+						selected = c
+						markPalette(c)
+						showHex(c)
+						if callback then
+							callback(c)
+						end
+					end
+				end)
+			end
+
+			register(br.path .. "/" .. label,
+				function()
+					if not selected then
+						return ""
+					end
+					return "#" .. selected:ToHex():upper()
+				end,
+				function(v)
+					local code = string.gsub(tostring(v), "#", "")
+					if #code ~= 6 or not tonumber(code, 16) then
+						return
+					end
+					local c = Color3.fromHex(code)
+					selected = c
+					markPalette(c)
+					showHex(c)
+					if callback then
+						callback(c)
+					end
+				end)
+
+			return function() -- clear the selection
+				selected = nil
+				markStroke.Transparency = 1
+			end
+		end
+
+		function br:keybind(label, default, callback, allowMouse)
+			local r = row(36)
+			text(r, label, 14, C.Text, BODY, UDim2.new(1, -152, 1, 0), UDim2.fromOffset(8, 0))
+			local b = round(button(r, UDim2.fromOffset(128, 30), UDim2.new(1, -136, 0, 3)), 10)
+			b.BackgroundColor3, b.BackgroundTransparency = C.CardHi, 0.15
+			stroke(b, color, 1.2, 0.35)
+			pressable(b)
+			local bound = default
+			local function name()
+				if bound == Enum.UserInputType.MouseButton2 then
+					return "RMB"
+				elseif bound == Enum.UserInputType.MouseButton3 then
+					return "MMB"
+				end
+				return bound.Name
+			end
+			local caption = text(b, name(), 13, C.Text, BOLD, nil, nil, ALIGN_CENTER)
+			local function apply(key)
+				bound = key
+				caption.Text = name()
+				if callback then
+					callback(key)
+				end
+			end
+			b.Activated:Connect(function()
+				if capture then
+					capture(nil)
+				end
+				caption.Text = "press a key…"
+				capture = function(input)
+					local key = nil
+					if input then
+						if input.UserInputType == Enum.UserInputType.Keyboard then
+							key = input.KeyCode
+						elseif allowMouse and (input.UserInputType == Enum.UserInputType.MouseButton2
+							or input.UserInputType == Enum.UserInputType.MouseButton3) then
+							key = input.UserInputType
+						else
+							return false
+						end
+					end
+					if key and key ~= Enum.KeyCode.Escape and not (allowMouse and key == menuKey) then
+						apply(key)
+					end
+					caption.Text = name()
+					capture = nil
+					return true
+				end
+			end)
+
+			register(br.path .. "/" .. label,
+				function()
+					return encodeKey(bound)
+				end,
+				function(v)
+					local key = decodeKey(v)
+					if key and key ~= Enum.KeyCode.Escape and (allowMouse or key.EnumType == Enum.KeyCode) then
+						apply(key)
+					end
+				end)
+		end
+
+		function br:number(label, default, min, max, callback)
+			local r = row(34)
+			text(r, label, 14, C.Text, BODY, UDim2.new(1, -152, 1, 0), UDim2.fromOffset(8, 0))
+			local box = round(new("TextBox", {
+				Parent = r, Size = UDim2.fromOffset(128, 28), Position = UDim2.new(1, -136, 0, 3),
+				BackgroundColor3 = C.CardHi, TextColor3 = C.White, FontFace = BOLD, TextSize = 13,
+				ClearTextOnFocus = false, Text = tostring(default),
+			}), 10)
+			stroke(box, color, 1.2, 0.35)
+			local value = default
+			local function apply(v)
+				value = v
+				box.Text = tostring(v)
+				if callback then
+					callback(v)
+				end
+			end
+			box.FocusLost:Connect(function()
+				local n = tonumber(box.Text)
+				if n and n == n then
+					apply(math.clamp(math.floor(n), min, max))
+				else
+					box.Text = tostring(value)
+				end
+			end)
+
+			register(br.path .. "/" .. label,
+				function()
+					return value
+				end,
+				function(v)
+					local n = tonumber(v)
+					if n and n == n then
+						apply(math.clamp(math.floor(n), min, max))
+					end
+				end)
+		end
+
+		-- plain text box, not saved in configs
+		function br:text(label, default)
+			local r = row(34)
+			text(r, label, 14, C.Text, BODY, UDim2.new(1, -152, 1, 0), UDim2.fromOffset(8, 0))
+			local box = round(new("TextBox", {
+				Parent = r, Size = UDim2.fromOffset(128, 28), Position = UDim2.new(1, -136, 0, 3),
+				BackgroundColor3 = C.CardHi, TextColor3 = C.White, FontFace = BOLD, TextSize = 13,
+				ClearTextOnFocus = false, Text = default or "", PlaceholderText = "type here",
+			}), 10)
+			stroke(box, color, 1.2, 0.35)
+			return box
+		end
+
+		function br:info(read)
+			local r = row(22)
+			local label = text(r, read(), 13, C.Blush, BOLD, UDim2.new(1, -16, 1, 0), UDim2.fromOffset(8, 0))
+			table.insert(infos, { label = label, read = read })
+		end
+
+		function br:button(label, callback)
+			local r = row(40)
+			local b = round(centered(button(r, UDim2.new(1, -16, 1, -4))), 13)
+			b.BackgroundColor3, b.BackgroundTransparency = C.White, 0
+			gradient(b, seq(color, C.Blush, C.Lilac), 8)
+			text(b, label, 14, C.Side, BLACK, nil, nil, ALIGN_CENTER)
+			pressable(b)
+			b.Activated:Connect(function()
+				if callback then
+					callback()
+				end
+			end)
+		end
+
+		-- live list of named rows (ticked by the user); rows are reused, not rebuilt
+		function br:itemList(count, onToggle)
+			local base = br.height
+			local slots = {}
+			for i = 1, count do
+				local r = frame(list, UDim2.new(1, 0, 0, 34))
+				r.LayoutOrder = 1000 + i
+				r.Visible = false
+				local b = round(button(r, UDim2.fromScale(1, 1)), 12)
+				b.BackgroundColor3 = C.CardHi
+				local paint = checkbox(b, UDim2.fromOffset(6, 5), color)
+				local caption = text(b, "", 14, C.Muted, BODY, UDim2.new(1, -48, 1, 0), UDim2.fromOffset(40, 0))
+				local slot = { frame = r, caption = caption, paint = paint, name = nil }
+				b.Activated:Connect(function()
+					if slot.name then
+						onToggle(slot.name)
+					end
+				end)
+				slots[i] = slot
+			end
+
+			return function(names, isSelected)
+				local visible = math.min(#names, count)
+				for i, slot in ipairs(slots) do
+					local name = i <= visible and names[i] or nil
+					slot.name = name
+					slot.frame.Visible = name ~= nil
+					if name then
+						local on = isSelected(name)
+						slot.caption.Text = name
+						slot.caption.TextColor3 = on and C.Text or C.Muted
+						slot.paint(on and "on" or "off")
+					end
+				end
+				local itemsH = visible > 0 and (visible * 34 + (visible - 1) * 6) or 0
+				br.height = base + (visible > 0 and ((base > 0 and 6 or 0) + itemsH) or 0)
+				list.Size = UDim2.new(1, -24, 0, br.height)
+				resize(false)
+			end
+		end
+
+		return br
+	end
+
+	return tab
+end
+
+--================================================== OPEN / CLOSE
+local blur = new("BlurEffect", { Parent = Lighting, Name = "AeroBlur", Size = 0 })
+local blurOn, winAlpha, isOpen, ready = true, 0, false, false
+
+local launcher = button(gui, UDim2.fromOffset(54, 54))
+launcher.AnchorPoint, launcher.Position = MID, UDim2.new(0, 46, 0.5, 0)
+gem(launcher, 54)
+local launcherScale = new("UIScale", { Parent = launcher, Scale = 0 })
+
+local function fit() -- shrinks the menu on small screens
+	local size = workspace.CurrentCamera.ViewportSize
+	return math.min(1, size.X / (W + 60), size.Y / (H + 60))
+end
+
+local function setOpen(open, from)
+	if open == isOpen then
+		return
+	end
+	isOpen = open
+	local scale = fit()
+	if open then
+		holder.Visible = true
+		set(holderScale, "Scale", scale * (from or 0.82))
+		for i, enter in ipairs(current.enter) do
+			task.delay(0.08 + (i - 1) * 0.06, enter)
+		end
+	else
+		table.clear(hovered)
+		task.delay(0.35, function()
+			if not isOpen then
+				holder.Visible = false
+			end
+		end)
+	end
+	spring(holderScale, "Scale", scale * (open and 1 or 0.86), open and 0.46 or 0.28, open and 0.68 or 1)
+	spring(win, "GroupTransparency", open and winAlpha or 1, 0.26)
+	spring(borderStroke, "Transparency", open and 0.05 or 1, 0.3)
+	for i, ring in ipairs(rings) do
+		spring(ring, "Transparency", open and ringAlpha(i) or 1, 0.3)
+	end
+	spring(blur, "Size", (open and blurOn) and 14 or 0, 0.4)
+	spring(launcherScale, "Scale", open and 0 or 1, 0.4, open and 1 or 0.55)
+end
+
+close.Activated:Connect(function()
+	setOpen(false)
+end)
+launcher.Activated:Connect(function()
+	if ready then
+		setOpen(true)
+	end
+end)
+launcher.MouseEnter:Connect(function()
+	if ready and not isOpen then
+		spring(launcherScale, "Scale", 1.18, 0.3, 0.55)
+	end
+end)
+launcher.MouseLeave:Connect(function()
+	if ready and not isOpen then
+		spring(launcherScale, "Scale", 1, 0.3, 0.7)
+	end
+end)
+
+--================================================== INPUT AND FRAMES
+local inputHooksReady = true
+track(UIS.InputBegan:Connect(function(input, processed)
+	if capture and capture(input) then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.Keyboard then
+		if ready and input.KeyCode == menuKey and not UIS:GetFocusedTextBox() then
+			setOpen(not isOpen)
+			return
+		end
+	elseif isOpen and isPress(input) then
+		ripple()
+	end
+	for _, hook in ipairs(inputHooks) do
+		hook(input, processed)
+	end
+end))
+track(UIS.InputChanged:Connect(function(input)
+	if drag and (input.UserInputType == Enum.UserInputType.MouseMovement or input == drag.input) then
+		drag.move(input.Position)
+	end
+end))
+track(UIS.InputEnded:Connect(function(input)
+	if drag and isPress(input) then
+		if drag.stop then
+			drag.stop()
+		end
+		drag = nil
+	end
+end))
+
+local clock, fps = 0, 60
+track(RunService.RenderStepped:Connect(function(dt)
+	clock += dt
+	fps += (1 / math.max(dt, 0.001) - fps) * 0.05
+	stepSprings(math.min(dt, 0.1))
+	stepCursor(dt, isOpen)
+	for _, g in ipairs(shimmer) do
+		g.Rotation = (clock * 70) % 360
+	end
+	for i, s in ipairs(sparks) do
+		s.Scale = 0.35 + 0.8 * math.abs(math.sin(clock * 1.8 + i * 1.3))
+	end
+	if isOpen then
+		borderGradient.Rotation = (clock * 50) % 360
+		for i, blob in ipairs(blobs) do
+			blob.root.Position = UDim2.fromScale(
+				blob.x + math.sin(clock * 0.35 + i * 2) * 0.07,
+				blob.y + math.cos(clock * 0.27 + i) * 0.09)
+		end
+	end
+end))
+
+local function unload()
+	for _, connection in ipairs(connections) do
+		connection:Disconnect()
+	end
+	for _, undo in ipairs(cleanup) do
+		pcall(undo)
+	end
+	table.clear(springs)
+	table.clear(registry)
+	blur:Destroy()
+	gui:Destroy()
+	fx:Destroy()
+	if getgenv then
+		getgenv().AeroESPUnload = nil
+	end
+end
+if getgenv then
+	getgenv().AeroESPUnload = unload
+end
+
+--================================================== INTRO (centered card)
+local function intro()
+	local base = fit()
+	local stage = centered(frame(gui, UDim2.fromOffset(340, 240)))
+	stage.ZIndex = 10
+	local stageScale = new("UIScale", { Parent = stage, Scale = base * 0.4 })
+	local auras = neon(stage, 32, C.Pink)
+	local card = new("CanvasGroup", {
+		Parent = stage, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, GroupTransparency = 1, ZIndex = 2,
+	})
+	round(card, 32)
+	gradient(frame(card, UDim2.fromScale(1, 1), nil, C.White),
+		seq(Color3.fromRGB(88, 32, 76), Color3.fromRGB(32, 12, 44)), 70)
+	local inner = centered(frame(card, UDim2.fromOffset(340, 240)))
+
+	local big = gem(inner, 96)
+	big.AnchorPoint, big.Position = MID, UDim2.fromOffset(170, 72)
+	local bigScale = new("UIScale", { Parent = big, Scale = 0 })
+
+	local letters = {}
+	local startX = (340 - #BRAND * 34) / 2
+	for i = 1, #BRAND do
+		local letter = text(inner, string.sub(BRAND, i, i), 42, C.Pink:Lerp(C.Lilac, (i - 1) / #BRAND), BLACK,
+			UDim2.fromOffset(34, 46), UDim2.fromOffset(startX + (i - 1) * 34, 152), ALIGN_CENTER)
+		letter.TextTransparency = 1
+		letter.TextTruncate = Enum.TextTruncate.None
+		letters[i] = letter
+	end
+
+	local status = text(inner, "fetching the gem", 13, C.Muted, BODY,
+		UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 178), ALIGN_CENTER)
+	local rail = round(frame(inner, UDim2.fromOffset(220, 6), UDim2.fromOffset(60, 208), C.Off, 0.45))
+	local fill = round(frame(rail, UDim2.fromScale(0, 1), nil, C.White))
+	gradient(fill, seq(C.Pink, C.Lilac, C.Aqua))
+
+	spring(stageScale, "Scale", base, 0.55, 0.6)
+	spring(card, "GroupTransparency", 0, 0.3)
+	task.wait(0.15)
+	spring(bigScale, "Scale", 1, 0.65, 0.45)
+
+	-- spark burst
+	local confetti = { C.Pink, C.Lilac, C.Aqua, C.Peach }
+	for i = 1, 16 do
+		local angle = i / 16 * math.pi * 2
+		local reach = 66 + (i % 3) * 24
+		local p = round(frame(inner, UDim2.fromOffset(9, 9), nil, confetti[i % 4 + 1]))
+		p.AnchorPoint, p.Position = MID, UDim2.fromOffset(170, 72)
+		spring(p, "Position", UDim2.fromOffset(170 + math.cos(angle) * reach, 72 + math.sin(angle) * reach), 0.8)
+		spring(p, "Size", UDim2.fromOffset(2, 2), 1.1)
+		spring(p, "BackgroundTransparency", 1, 1.2)
+	end
+
+	for i, letter in ipairs(letters) do
+		task.wait(0.09)
+		spring(letter, "Position", UDim2.fromOffset(startX + (i - 1) * 34, 126), 0.45, 0.5)
+		spring(letter, "TextTransparency", 0, 0.3)
+	end
+
+	for _, step in ipairs({ { "fetching the gem", 0.35 }, { "polishing the facets", 0.75 }, { "all shiny ✨", 1 } }) do
+		status.Text = step[1]
+		spring(fill, "Size", UDim2.fromScale(step[2], 1), 0.45)
+		task.wait(0.55)
+	end
+
+	-- the card expands into the window, like an iOS app
+	spring(stage, "Size", UDim2.fromOffset(W, H), 0.42, 0.85)
+	spring(card, "GroupTransparency", 1, 0.3)
+	for _, ring in ipairs(auras) do
+		spring(ring, "Transparency", 1, 0.3)
+	end
+	task.wait(0.16)
+	ready = true
+	setOpen(true, 0.96)
+	task.delay(0.7, function()
+		stage:Destroy()
+	end)
+end
+
+--================================================== CONFIG STORAGE
+-- Uses the executor file API when present, otherwise keeps configs in memory for this session.
+local CONFIG_DIR = "AeroConfigs"
+local HAS_FS = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+local memory = {} -- name -> JSON text (only used without a file API)
+local known = {} -- name -> true, names written this session (listing fallback)
+local configStatus = "ready"
+local configNames = {}
+local selectedConfig = nil -- name picked in the Settings list
+local CONFIG_SLOTS = 20
+
+local function configPath(name)
+	return CONFIG_DIR .. "/" .. name .. ".json"
+end
+
+local function validConfigName(name)
+	local trimmed = (name or ""):match("^%s*(.-)%s*$")
+	if #trimmed == 0 or #trimmed > 32 then
+		return nil
+	end
+	if string.find(trimmed, "[/\\:*?\"<>|%c]") then
+		return nil
+	end
+	return trimmed
+end
+
+local function storeRead(name)
+	if HAS_FS then
+		local ok, data = pcall(function()
+			if isfile(configPath(name)) then
+				return readfile(configPath(name))
+			end
+			return nil
+		end)
+		if ok and data and data ~= "" then
+			return data
+		end
+		return nil
+	end
+	return memory[name]
+end
+
+local function storeExists(name)
+	local data = storeRead(name)
+	return data ~= nil and data ~= ""
+end
+
+local function storeWrite(name, data)
+	if not HAS_FS then
+		memory[name] = data
+		known[name] = true
+		return true
+	end
+	if type(makefolder) == "function" and type(isfolder) == "function" and not isfolder(CONFIG_DIR) then
+		pcall(makefolder, CONFIG_DIR)
+	end
+	local ok = pcall(writefile, configPath(name), data)
+	if ok then
+		known[name] = true
+	end
+	return ok
+end
+
+local function storeDelete(name)
+	known[name] = nil
+	if not HAS_FS then
+		memory[name] = nil
+		return true
+	end
+	if type(delfile) == "function" then
+		return (pcall(delfile, configPath(name)))
+	end
+	-- no delete function: blank the file, and the listing skips empty files
+	return (pcall(writefile, configPath(name), ""))
+end
+
+local function storeList()
+	local out, seen = {}, {}
+	local function add(name)
+		if name and not seen[name] and storeExists(name) then
+			seen[name] = true
+			table.insert(out, name)
+		end
+	end
+	if HAS_FS and type(listfiles) == "function" then
+		local ok, paths = pcall(listfiles, CONFIG_DIR)
+		if ok and type(paths) == "table" then
+			for _, path in ipairs(paths) do
+				add(string.match(tostring(path), "([^/\\]+)%.json$"))
+			end
+		end
+	end
+	for name in pairs(known) do
+		add(name)
+	end
+	for name in pairs(memory) do
+		add(name)
+	end
+	table.sort(out)
+	return out
+end
+
+local function refreshConfigList()
+	configNames = storeList()
+end
+
+local function saveConfig(rawName)
+	local name = validConfigName(rawName)
+	if not name then
+		configStatus = "bad name: 1-32 chars, no / \\ : * ? \" < > |"
+		return
+	end
+	if storeExists(name) then
+		configStatus = "'" .. name .. "' already exists, use another name"
+		return
+	end
+	local values = {}
+	for key, entry in pairs(registry) do
+		local ok, value = pcall(entry.get)
+		if ok and value ~= nil then
+			values[key] = value
+		end
+	end
+	local encoded, json = pcall(HttpService.JSONEncode, HttpService, { version = 1, values = values })
+	if not encoded then
+		configStatus = "could not encode settings"
+		return
+	end
+	if not storeWrite(name, json) then
+		configStatus = "could not write '" .. name .. "'"
+		return
+	end
+	configStatus = "created '" .. name .. "' (" .. (function()
+		local n = 0
+		for _ in pairs(values) do
+			n += 1
+		end
+		return n
+	end)() .. " settings)"
+	refreshConfigList()
+end
+
+local function loadConfig(rawName)
+	local name = validConfigName(rawName)
+	if not name then
+		configStatus = "bad name: 1-32 chars, no / \\ : * ? \" < > |"
+		return
+	end
+	local data = storeRead(name)
+	if not data then
+		configStatus = "no config named '" .. name .. "'"
+		return
+	end
+	local ok, payload = pcall(HttpService.JSONDecode, HttpService, data)
+	if not ok or type(payload) ~= "table" or type(payload.values) ~= "table" then
+		configStatus = "config '" .. name .. "' is damaged"
+		return
+	end
+	local applied, failed = 0, 0
+	for key, value in pairs(payload.values) do
+		local entry = registry[key]
+		if entry then
+			if pcall(entry.set, value) then
+				applied += 1
+			else
+				failed += 1
+			end
+		end
+	end
+	configStatus = "loaded '" .. name .. "': " .. applied .. " settings"
+		.. (failed > 0 and (", " .. failed .. " failed") or "")
+end
+
+local function renameConfig(rawOld, rawNew)
+	local oldName, newName = validConfigName(rawOld), validConfigName(rawNew)
+	if not oldName or not newName then
+		configStatus = "rename needs a valid current name and a valid new name"
+		return
+	end
+	if oldName == newName then
+		configStatus = "new name is the same as the old one"
+		return
+	end
+	local data = storeRead(oldName)
+	if not data then
+		configStatus = "no config named '" .. oldName .. "'"
+		return
+	end
+	if storeExists(newName) then
+		configStatus = "'" .. newName .. "' already exists"
+		return
+	end
+	if not storeWrite(newName, data) then
+		configStatus = "could not write '" .. newName .. "'"
+		return
+	end
+	storeDelete(oldName)
+	configStatus = "renamed '" .. oldName .. "' to '" .. newName .. "'"
+	refreshConfigList()
+end
+
+local function deleteConfig(rawName)
+	local name = validConfigName(rawName)
+	if not name then
+		configStatus = "bad name"
+		return
+	end
+	if not storeExists(name) then
+		configStatus = "no config named '" .. name .. "'"
+		return
+	end
+	storeDelete(name)
+	configStatus = "deleted '" .. name .. "'"
+	refreshConfigList()
+end
+
+refreshConfigList()
+
+--================================================== ESP + NPC AIM
+-- A separate function keeps the main chunk under Luau's 200-local limit
+local function buildFeatures(espTab, npcTab, aimTab, home)
+	local Workspace = workspace
+	local HAS_DRAWING = type(Drawing) == "table" and type(Drawing.new) == "function"
+	local ESP_FONT = 1
+	if HAS_DRAWING and type(Drawing.Fonts) == "table" and Drawing.Fonts.Plex then
+		ESP_FONT = Drawing.Fonts.Plex
+	end
+
+	local PALETTE = { C.Pink, C.Aqua, C.Lime, C.Yellow, C.Lilac, C.Red, C.White }
+	local MODES = { "Text", "Highlight", "Both" }
+	local AIM_PARTS = { "Head", "UpperTorso", "HumanoidRootPart" }
+	local NPC_FOLDERS = { "Npcs", "Guards", "Police" }
+	local AIM_RENDER = "AeroUnified_Aim"
+	local KIND_LABEL = { Civilian = "CIVILIAN", Police = "POLICE", Guard = "GUARD", Dog = "DOG" }
+	local PICKER_SLOTS = 40
+
+	local function esp(mode, color, maxDist)
+		return { Enabled = false, Mode = mode, Color = color, ShowDist = true, MaxDist = maxDist }
+	end
+	local CFG = {
+		MaxLabels = 80,
+		MaxHighlights = 60,
+		LootScan = 0.3,
+		NpcScan = 0.5,
+		Camera = esp("Both", C.Pink, 250),
+		Loot = esp("Text", C.Aqua, 150),
+		Npc = {
+			Civilian = esp("Text", C.Aqua, 200),
+			Police = esp("Both", C.Lilac, 250),
+			Guard = esp("Both", C.Yellow, 250),
+			Dog = esp("Both", C.Pink, 150),
+		},
+		Aim = {
+			Enabled = false, Holding = false, Mode = "Hold", Bind = Enum.KeyCode.Q,
+			Groups = { Civilian = true, Police = true, Guard = true },
+			VisibleOnly = true, AimPart = "Head", FOV = 150, ShowFOV = false,
+			FovColor = C.Pink, Smooth = 30, MaxDistance = 400, HudAim = false, HudTarget = false,
+		},
+	}
+	CFG.Loot.MinPrice = 0
+	CFG.Loot.SelectedOnly = false
+	CFG.Loot.Selected = {} -- item name -> true
+
+	local state = { unloaded = false, cameras = {}, loot = {}, npcs = {}, hl = {}, drawings = {} }
+	local aimState = { lock = nil, targetState = "none", reason = "OFF" }
+
+	local function getRoot()
+		local char = LP.Character
+		return char and char:FindFirstChild("HumanoidRootPart")
+	end
+
+	local function isAliveNpc(model)
+		local hum = model:FindFirstChildOfClass("Humanoid")
+		if not hum then return true end
+		if hum.Health <= 0 then return false end
+		return hum:GetState() ~= Enum.HumanoidStateType.Dead
+	end
+
+	local function labelOf(model)
+		return (string.gsub(model.Name, "%s*Model$", ""))
+	end
+
+	-- Scans ----------------------------------------------------
+	local function isCamera(obj)
+		return obj:IsA("Model") and string.find(obj.Name, "SecurityCamera", 1, true) ~= nil
+	end
+
+	track(Workspace.DescendantAdded:Connect(function(obj)
+		if isCamera(obj) then
+			task.defer(function()
+				if not state.unloaded and obj.Parent then
+					state.cameras[obj] = true
+				end
+			end)
+		end
+	end))
+	track(Workspace.DescendantRemoving:Connect(function(obj)
+		state.cameras[obj] = nil
+	end))
+
+	task.spawn(function()
+		for i, obj in ipairs(Workspace:GetDescendants()) do
+			if state.unloaded then return end
+			if isCamera(obj) then state.cameras[obj] = true end
+			if i % 300 == 0 then task.wait() end
+		end
+	end)
+
+	local function getPrice(model)
+		local v = model:GetAttribute("Value")
+		if type(v) ~= "number" then v = model:GetAttribute("FreeValue") end
+		return type(v) == "number" and v or 0
+	end
+
+	local function scanLoot()
+		local folder = Workspace:FindFirstChild("Loot")
+		local root = getRoot()
+		if not folder or not root then
+			state.loot = {}
+			return
+		end
+		local origin = root.Position
+		local list = {}
+		for _, model in ipairs(folder:GetChildren()) do
+			if model:IsA("Model") then
+				local price = getPrice(model)
+				if price >= CFG.Loot.MinPrice then
+					local anchor = model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true)
+					if anchor and (anchor.Position - origin).Magnitude <= CFG.Loot.MaxDist then
+						table.insert(list, {
+							model = model, anchor = anchor, price = price,
+							label = labelOf(model),
+						})
+					end
+				end
+			end
+		end
+		table.sort(list, function(a, b)
+			return (a.anchor.Position - origin).Magnitude < (b.anchor.Position - origin).Magnitude
+		end)
+		for i = #list, 200, -1 do list[i] = nil end
+		state.loot = list
+	end
+
+	-- every distinct item name in the Loot folder, regardless of distance
+	local function collectLootNames()
+		local folder = Workspace:FindFirstChild("Loot")
+		local seen, names = {}, {}
+		if folder then
+			local children = folder:GetChildren()
+			for i = 1, math.min(#children, 600) do
+				local model = children[i]
+				if model:IsA("Model") then
+					local label = labelOf(model)
+					if not seen[label] then
+						seen[label] = true
+						table.insert(names, label)
+					end
+				end
+			end
+		end
+		table.sort(names)
+		return names
+	end
+
+	local function classify(folderName, model)
+		local n = string.lower(model.Name)
+		if string.find(n, "bed", 1, true) then return nil end
+		if string.find(n, "dog", 1, true) or string.find(n, "k9", 1, true) then return "Dog" end
+		if not model:FindFirstChildOfClass("Humanoid") then return nil end
+		if folderName == "Npcs" and model.Name == "Resident" then
+			return "Civilian"
+		elseif folderName == "Police" then
+			return "Police"
+		elseif folderName == "Guards" then
+			return "Guard"
+		end
+		return nil
+	end
+
+	local function scanNpcs()
+		local list = {}
+		for _, folderName in ipairs(NPC_FOLDERS) do
+			local folder = Workspace:FindFirstChild(folderName)
+			if folder then
+				for _, model in ipairs(folder:GetChildren()) do
+					if model:IsA("Model") and not Players:GetPlayerFromCharacter(model) then
+						local kind = classify(folderName, model)
+						local anchor = kind and (model:FindFirstChild("HumanoidRootPart")
+							or model.PrimaryPart
+							or model:FindFirstChildWhichIsA("BasePart", true))
+						if anchor then
+							table.insert(list, { model = model, kind = kind, anchor = anchor })
+						end
+					end
+				end
+			end
+		end
+		state.npcs = list
+	end
+
+	task.spawn(function()
+		while not state.unloaded do
+			scanLoot()
+			task.wait(CFG.LootScan)
+		end
+	end)
+	task.spawn(function()
+		while not state.unloaded do
+			scanNpcs()
+			task.wait(CFG.NpcScan)
+		end
+	end)
+
+	-- ESP renderer ---------------------------------------------
+	local function getHighlight(model)
+		local h = state.hl[model]
+		if not h or not h.Parent then
+			h = new("Highlight", {
+				Name = "AeroHL", DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+				FillTransparency = 0.45, OutlineTransparency = 0, Adornee = model,
+				Enabled = false, Parent = model,
+			})
+			state.hl[model] = h
+		end
+		return h
+	end
+
+	local function getDrawing(i)
+		local d = state.drawings[i]
+		if not d then
+			d = Drawing.new("Text")
+			d.Size = 14
+			d.Center = true
+			d.Outline = true
+			pcall(function() d.Font = ESP_FONT end)
+			state.drawings[i] = d
+		end
+		return d
+	end
+
+	local function pushEntry(list, root, model, pos, label, cfg)
+		if not cfg.Enabled or not model.Parent then return end
+		local d = (pos - root.Position).Magnitude
+		if d > cfg.MaxDist then return end
+		table.insert(list, { model = model, pos = pos, text = label, cfg = cfg, dist = d })
+	end
+
+	local function collectEntries(root)
+		local list = {}
+		for model in pairs(state.cameras) do
+			if model.Parent then
+				pushEntry(list, root, model, model:GetPivot().Position, "CAMERA", CFG.Camera)
+			end
+		end
+		for _, it in ipairs(state.loot) do
+			local wanted = not CFG.Loot.SelectedOnly or CFG.Loot.Selected[it.label] == true
+			if wanted and it.anchor.Parent then
+				pushEntry(list, root, it.model, it.anchor.Position,
+					string.format("%s  $%d", it.label, it.price), CFG.Loot)
+			end
+		end
+		for _, e in ipairs(state.npcs) do
+			local cfg = CFG.Npc[e.kind]
+			if cfg and cfg.Enabled and e.anchor.Parent and isAliveNpc(e.model) then
+				pushEntry(list, root, e.model, e.anchor.Position, KIND_LABEL[e.kind], cfg)
+			end
+		end
+		table.sort(list, function(a, b) return a.dist < b.dist end)
+		return list
+	end
+
+	local function renderEsp(camera, root)
+		local entries = (camera and root) and collectEntries(root) or {}
+		local usedHl, count = {}, 0
+		for _, en in ipairs(entries) do
+			if en.cfg.Mode ~= "Text" and count < CFG.MaxHighlights then
+				count += 1
+				usedHl[en.model] = true
+				local h = getHighlight(en.model)
+				h.FillColor = en.cfg.Color
+				h.OutlineColor = en.cfg.Color
+				h.Enabled = true
+			end
+		end
+		for model, h in pairs(state.hl) do
+			if not usedHl[model] then h.Enabled = false end
+		end
+		if HAS_DRAWING then
+			local used = 0
+			for _, en in ipairs(entries) do
+				if en.cfg.Mode ~= "Highlight" and used < CFG.MaxLabels then
+					local sp = camera:WorldToViewportPoint(en.pos)
+					if sp.Z > 0 then
+						used += 1
+						local d = getDrawing(used)
+						local label = en.text
+						if en.cfg.ShowDist then
+							label = string.format("%s  [%.0f st]", label, en.dist)
+						end
+						d.Text = label
+						d.Color = en.cfg.Color
+						d.Position = Vector2.new(sp.X, sp.Y)
+						d.Visible = true
+					end
+				end
+			end
+			for i = used + 1, #state.drawings do
+				state.drawings[i].Visible = false
+			end
+		end
+	end
+
+	task.spawn(function()
+		while not state.unloaded do
+			for model, h in pairs(state.hl) do
+				if not model.Parent then
+					pcall(function() h:Destroy() end)
+					state.hl[model] = nil
+				end
+			end
+			task.wait(1)
+		end
+	end)
+
+	-- Item picker helpers ----------------------------------------
+	local setPickerItems -- assigned when the picker is built below
+
+	local function refreshPicker()
+		if state.unloaded or not setPickerItems then return end
+		local selected, rest = {}, {}
+		for _, n in ipairs(collectLootNames()) do
+			if CFG.Loot.Selected[n] then
+				table.insert(selected, n)
+			else
+				table.insert(rest, n)
+			end
+		end
+		-- selected names that are not in the Loot folder right now stay visible
+		local known = {}
+		for _, n in ipairs(selected) do known[n] = true end
+		for _, n in ipairs(rest) do known[n] = true end
+		local extra = {}
+		for n in pairs(CFG.Loot.Selected) do
+			if not known[n] then table.insert(extra, n) end
+		end
+		table.sort(extra)
+		for _, n in ipairs(extra) do table.insert(selected, n) end
+
+		local names = {}
+		for _, n in ipairs(selected) do table.insert(names, n) end
+		for _, n in ipairs(rest) do table.insert(names, n) end
+		while #names > PICKER_SLOTS do table.remove(names) end
+		setPickerItems(names, function(n) return CFG.Loot.Selected[n] == true end)
+	end
+
+	local function toggleLootItem(name)
+		if CFG.Loot.Selected[name] then
+			CFG.Loot.Selected[name] = nil
+		else
+			CFG.Loot.Selected[name] = true
+		end
+		refreshPicker()
+	end
+
+	-- NPC aim --------------------------------------------------
+	local function aimAllowed(kind)
+		if kind == "Dog" then return false end
+		return CFG.Aim.Groups[kind] == true
+	end
+
+	local function aimGetPart(model)
+		return model:FindFirstChild(CFG.Aim.AimPart) or model:FindFirstChild("HumanoidRootPart")
+	end
+
+	local function aimHasLos(cam, part, model)
+		local origin = cam.CFrame.Position
+		local exclude = { model }
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p.Character then table.insert(exclude, p.Character) end
+		end
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = exclude
+		params.IgnoreWater = true
+		return Workspace:Raycast(origin, part.Position - origin, params) == nil
+	end
+
+	local function aimCandidates(cam)
+		local center = cam.ViewportSize / 2
+		local root = getRoot()
+		local bestVis, bestVisD = nil, CFG.Aim.FOV
+		local bestAny, bestAnyD = nil, CFG.Aim.FOV
+		for _, e in ipairs(state.npcs) do
+			if aimAllowed(e.kind) and e.model.Parent and isAliveNpc(e.model) then
+				local part = aimGetPart(e.model)
+				if part and (not root or (part.Position - root.Position).Magnitude <= CFG.Aim.MaxDistance) then
+					local pos, onScreen = cam:WorldToViewportPoint(part.Position)
+					if onScreen and pos.Z > 0 then
+						local d = (Vector2.new(pos.X, pos.Y) - center).Magnitude
+						if d < bestAnyD then
+							bestAny, bestAnyD = e, d
+						end
+						if d < bestVisD and (not CFG.Aim.VisibleOnly or aimHasLos(cam, part, e.model)) then
+							bestVis, bestVisD = e, d
+						end
+					end
+				end
+			end
+		end
+		return bestVis, bestAny
+	end
+
+	-- Sticky: keep the target while it stays inside 1.3x FOV
+	local function aimLockValid(cam, e)
+		if not e.model.Parent or not aimAllowed(e.kind) or not isAliveNpc(e.model) then return false end
+		local part = aimGetPart(e.model)
+		if not part then return false end
+		local pos, onScreen = cam:WorldToViewportPoint(part.Position)
+		if not (onScreen and pos.Z > 0) then return false end
+		local center = cam.ViewportSize / 2
+		if (Vector2.new(pos.X, pos.Y) - center).Magnitude > CFG.Aim.FOV * 1.3 then return false end
+		return not CFG.Aim.VisibleOnly or aimHasLos(cam, part, e.model)
+	end
+
+	local function smoothAlpha(dt)
+		local s = CFG.Aim.Smooth
+		if s <= 0 then return 1 end
+		return 1 - math.exp(-dt / ((s / 100) * 0.5))
+	end
+
+	local aimFov = nil
+	if HAS_DRAWING then
+		aimFov = Drawing.new("Circle")
+		aimFov.Thickness = 2
+		aimFov.NumSides = 72
+		aimFov.Filled = false
+		aimFov.Visible = false
+	end
+
+	local function aimStep(dt, cam)
+		if aimFov then
+			aimFov.Position = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+			aimFov.Radius = CFG.Aim.FOV
+			aimFov.Color = CFG.Aim.FovColor
+			aimFov.Visible = CFG.Aim.Enabled and CFG.Aim.ShowFOV
+		end
+		if not CFG.Aim.Enabled or not CFG.Aim.Holding then
+			aimState.lock = nil
+			aimState.targetState = "none"
+			aimState.reason = CFG.Aim.Enabled and "IDLE" or "OFF"
+			return
+		end
+		local entry = aimState.lock
+		if not (entry and aimLockValid(cam, entry)) then
+			local vis, any = aimCandidates(cam)
+			entry = vis
+			aimState.lock = entry
+			if not entry then
+				aimState.targetState = any and "blocked" or "none"
+				aimState.reason = any and "WALL" or "NO TARGET"
+				return
+			end
+		end
+		local part = aimGetPart(entry.model)
+		if not part then
+			aimState.lock = nil
+			aimState.reason = "NO TARGET"
+			return
+		end
+		cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(cam.CFrame.Position, part.Position), smoothAlpha(dt))
+		aimState.targetState = "clear"
+		aimState.reason = "LOCKED"
+	end
+
+	-- HUD ------------------------------------------------------
+	local hudGui = screen("AeroAimHUD", 102)
+	hudGui.Enabled = false
+	local hudBox = round(frame(hudGui, UDim2.fromOffset(100, 0), UDim2.new(1, -14, 0, 14), C.Side, 0.12), 12)
+	hudBox.AnchorPoint = Vector2.new(1, 0)
+	hudBox.AutomaticSize = Enum.AutomaticSize.Y
+	stroke(hudBox, C.Pink, 1, 0.4)
+	new("UIListLayout", { Parent = hudBox, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder })
+	new("UIPadding", {
+		Parent = hudBox, PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8),
+		PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10),
+	})
+	local function hudRow(label, order)
+		local row = frame(hudBox, UDim2.new(1, 0, 0, 18))
+		row.LayoutOrder = order
+		local dot = round(frame(row, UDim2.fromOffset(10, 10), UDim2.new(0, 0, 0.5, -5), C.Muted))
+		text(row, label, 12, C.Text, BOLD, UDim2.new(1, -18, 1, 0), UDim2.fromOffset(18, 0))
+		return row, dot
+	end
+	local aimRow, aimDot = hudRow("AIM", 1)
+	local targetRow, targetDot = hudRow("TARGET", 2)
+
+	local function updateAimHud()
+		aimRow.Visible = CFG.Aim.HudAim
+		targetRow.Visible = CFG.Aim.HudTarget
+		hudGui.Enabled = CFG.Aim.HudAim or CFG.Aim.HudTarget
+		aimDot.BackgroundColor3 = not CFG.Aim.Enabled and C.Muted
+			or (CFG.Aim.Holding and C.Lime or C.Yellow)
+		targetDot.BackgroundColor3 = aimState.targetState == "clear" and C.Lime
+			or (aimState.targetState == "blocked" and C.Red or C.Muted)
+	end
+
+	-- Menu: ESP ------------------------------------------------
+	local function espBranch(tab, heading, desc, cfg, open)
+		local br = tab:branch(heading, desc, open)
+		br:check(heading .. " enabled", cfg.Enabled, function(v) cfg.Enabled = v end)
+		br:check("Show distance", cfg.ShowDist, function(v) cfg.ShowDist = v end)
+		br:segment("Style", MODES, cfg.Mode, function(v) cfg.Mode = v end)
+		br:colors("Color", PALETTE, function(v) cfg.Color = v end, cfg.Color)
+		br:number("Max distance (studs)", cfg.MaxDist, 1, 100000, function(v) cfg.MaxDist = v end)
+		return br
+	end
+
+	espBranch(espTab, "Camera ESP", "security cameras", CFG.Camera, true)
+	local loot = espBranch(espTab, "Loot ESP", "items with their price", CFG.Loot)
+	loot:number("Minimum price ($)", 0, 0, 1000000000, function(v) CFG.Loot.MinPrice = v end)
+
+	local itemBranch = espTab:branch("Item picker", "tick items from the live loot scan", true)
+	itemBranch:segment("Show loot", { "All items", "Selected only" }, "All items", function(v)
+		CFG.Loot.SelectedOnly = v == "Selected only"
+	end)
+	setPickerItems = itemBranch:itemList(PICKER_SLOTS, toggleLootItem)
+	register(itemBranch.path .. "/Selected items",
+		function()
+			local out = {}
+			for n in pairs(CFG.Loot.Selected) do
+				table.insert(out, n)
+			end
+			table.sort(out)
+			return out
+		end,
+		function(v)
+			if type(v) ~= "table" then return end
+			CFG.Loot.Selected = {}
+			for _, n in ipairs(v) do
+				if type(n) == "string" then
+					CFG.Loot.Selected[n] = true
+				end
+			end
+			refreshPicker()
+		end)
+
+	espBranch(npcTab, "Civilians", "Resident", CFG.Npc.Civilian, true)
+	espBranch(npcTab, "Police", "Chief, Officer", CFG.Npc.Police)
+	espBranch(npcTab, "Guards", "Guard", CFG.Npc.Guard)
+	espBranch(npcTab, "Dogs", "pets and police dogs", CFG.Npc.Dog)
+	local limits = npcTab:branch("Limits", "shared by every ESP type")
+	limits:slider("Max labels on screen", 1, 500, CFG.MaxLabels, "", function(v) CFG.MaxLabels = v end)
+	limits:slider("Max highlighted models", 1, 300, CFG.MaxHighlights, "", function(v) CFG.MaxHighlights = v end)
+
+	-- Menu: Aim ------------------------------------------------
+	local aim = aimTab:branch("NPC Aim", "activation and targets", true)
+	aim:check("Aim enabled", false, function(v)
+		CFG.Aim.Enabled = v
+		if not v then CFG.Aim.Holding = false end
+	end)
+	aim:check("Visible targets only", CFG.Aim.VisibleOnly, function(v) CFG.Aim.VisibleOnly = v end)
+	aim:info(function()
+		local mode = not CFG.Aim.Enabled and "OFF" or (CFG.Aim.Holding and "ACTIVE" or "READY")
+		return "Aim: " .. mode .. "   •   status: " .. aimState.reason
+	end)
+	aim:segment("Mode", { "Hold", "Toggle" }, CFG.Aim.Mode, function(v)
+		CFG.Aim.Mode = v
+		CFG.Aim.Holding = false
+	end)
+	aim:keybind("Aim key (keyboard, RMB, MMB)", CFG.Aim.Bind, function(key)
+		CFG.Aim.Bind = key
+		CFG.Aim.Holding = false
+	end, true)
+	aim:check("Civilians", true, function(v) CFG.Aim.Groups.Civilian = v end)
+	aim:check("Police", true, function(v) CFG.Aim.Groups.Police = v end)
+	aim:check("Guards", true, function(v) CFG.Aim.Groups.Guard = v end)
+	aim:segment("Body part", AIM_PARTS, CFG.Aim.AimPart, function(v) CFG.Aim.AimPart = v end)
+
+	local move = aimTab:branch("Smoothing and FOV", "0 smoothing means instant")
+	move:slider("Smoothing", 0, 100, CFG.Aim.Smooth, "", function(v) CFG.Aim.Smooth = v end)
+	move:check("Show FOV circle", false, function(v) CFG.Aim.ShowFOV = v end)
+	move:slider("FOV radius", 30, 500, CFG.Aim.FOV, " px", function(v) CFG.Aim.FOV = v end)
+	move:colors("FOV circle color", PALETTE, function(v) CFG.Aim.FovColor = v end, CFG.Aim.FovColor)
+	move:number("Max aim distance (studs)", CFG.Aim.MaxDistance, 1, 100000, function(v) CFG.Aim.MaxDistance = v end)
+
+	local dots = aimTab:branch("Corner indicators", "small status dots")
+	dots:check("AIM dot", false, function(v) CFG.Aim.HudAim = v end)
+	dots:check("TARGET dot", false, function(v) CFG.Aim.HudTarget = v end)
+
+	-- Menu: Home -----------------------------------------------
+	local live = home:branch("Live counts", "what the scanners see", true)
+	live:info(function()
+		local n = 0
+		for _ in pairs(state.cameras) do n += 1 end
+		return "Cameras: " .. n .. "   •   loot near: " .. #state.loot .. "   •   NPCs: " .. #state.npcs
+	end)
+	local contacts = home:branch("Contacts", "Telegram and Discord")
+	contacts:info(function() return "Telegram   @gribnoeragu" end)
+	contacts:info(function() return "Discord   @grbedov" end)
+
+	-- Input ----------------------------------------------------
+	local function aimMatches(input)
+		return input.KeyCode == CFG.Aim.Bind or input.UserInputType == CFG.Aim.Bind
+	end
+	table.insert(inputHooks, function(input, processed)
+		if processed or not CFG.Aim.Enabled or not aimMatches(input) then return end
+		if CFG.Aim.Mode == "Hold" then
+			CFG.Aim.Holding = true
+		else
+			CFG.Aim.Holding = not CFG.Aim.Holding
+		end
+	end)
+	track(UIS.InputEnded:Connect(function(input)
+		if CFG.Aim.Mode == "Hold" and aimMatches(input) then CFG.Aim.Holding = false end
+	end))
+	track(UIS.WindowFocusReleased:Connect(function()
+		CFG.Aim.Holding = false
+	end))
+
+	-- Loops ----------------------------------------------------
+	local savedMouse = nil
+	track(RunService.RenderStepped:Connect(function()
+		renderEsp(Workspace.CurrentCamera, getRoot())
+		-- unlock the mouse while the menu is open, restore it once on close
+		if isOpen then
+			savedMouse = savedMouse or UIS.MouseBehavior
+			UIS.MouseBehavior = Enum.MouseBehavior.Default
+		elseif savedMouse then
+			UIS.MouseBehavior = savedMouse
+			savedMouse = nil
+		end
+	end))
+
+	RunService:BindToRenderStep(AIM_RENDER, Enum.RenderPriority.Camera.Value + 1, function(dt)
+		local cam = Workspace.CurrentCamera
+		if cam then aimStep(dt, cam) end
+		updateAimHud()
+	end)
+
+	task.spawn(function()
+		while not state.unloaded do
+			for _, entry in ipairs(infos) do
+				entry.label.Text = entry.read()
+			end
+			task.wait(0.25)
+		end
+	end)
+
+	task.spawn(function()
+		while not state.unloaded do
+			refreshPicker()
+			task.wait(1)
+		end
+	end)
+
+	table.insert(cleanup, function()
+		state.unloaded = true
+		CFG.Aim.Holding = false
+		pcall(function() RunService:UnbindFromRenderStep(AIM_RENDER) end)
+		if savedMouse then UIS.MouseBehavior = savedMouse end
+		for _, d in pairs(state.drawings) do pcall(function() d:Remove() end) end
+		for _, h in pairs(state.hl) do pcall(function() h:Destroy() end) end
+		state.drawings, state.hl = {}, {}
+		if aimFov then pcall(function() aimFov:Remove() end) end
+		hudGui:Destroy()
+	end)
+
+	if not HAS_DRAWING then
+		notify("No Drawing API: labels and FOV circle off", C.Peach)
+	end
+
+	refreshPicker()
+end
+
+--================================================== CONTENT
+-- tabs and settings
+do
+	local home = addTab("Home", "🏠", C.Pink, "everything important at hand")
+	local espTab = addTab("World ESP", "📷", C.Aqua, "cameras and loot")
+	local npcTab = addTab("NPC ESP", "👮", C.Lilac, "civilians, police, guards, dogs")
+	local aimTab = addTab("NPC Aim", "🎯", C.Peach, "aim at NPC targets")
+	local hud = addTab("Screen", "🧩", C.Aqua, "what shows over the game")
+	local prefs = addTab("Settings", "⚙️", C.Blush, "menu, keys, configs")
+
+	-- profile card
+	local profile = round(frame(home.page, UDim2.new(1, 0, 0, 108), nil, C.White), 20)
+	gradient(profile, seq(C.Blush, C.Pink, C.Lilac), 15)
+	avatar(profile, 72, UDim2.fromOffset(18, 18))
+	text(profile, "Hi, " .. LP.DisplayName .. "!", 21, C.Side, BLACK,
+		UDim2.new(1, -120, 0, 28), UDim2.fromOffset(106, 20))
+	text(profile, "@" .. LP.Name, 13, C.Side, BOLD, UDim2.new(1, -120, 0, 18), UDim2.fromOffset(106, 47))
+	local stats = text(profile, "", 13, C.Side, BLACK, UDim2.new(1, -120, 0, 18), UDim2.fromOffset(106, 70))
+	local started = os.clock()
+	task.spawn(function()
+		while profile.Parent do
+			local s = math.floor(os.clock() - started)
+			stats.Text = string.format("FPS %d   •   ping %d ms   •   %02d:%02d",
+				math.floor(fps + 0.5), math.floor(LP:GetNetworkPing() * 1000), s // 60, s % 60)
+			task.wait(0.5)
+		end
+	end)
+
+	-- screen
+	local core = hud:branch("Roblox elements", "what stays on screen", true)
+	for _, entry in ipairs({
+		{ "Chat", Enum.CoreGuiType.Chat },
+		{ "Player list", Enum.CoreGuiType.PlayerList },
+		{ "Backpack", Enum.CoreGuiType.Backpack },
+		{ "Health", Enum.CoreGuiType.Health },
+	}) do
+		local label, kind = entry[1], entry[2]
+		local was = StarterGui:GetCoreGuiEnabled(kind)
+		core:check(label, was, function(on)
+			StarterGui:SetCoreGuiEnabled(kind, on)
+		end)
+		table.insert(cleanup, function()
+			StarterGui:SetCoreGuiEnabled(kind, was)
+		end)
+	end
+
+	-- neon cursor (ring removed)
+	local pointer = hud:branch("Neon cursor", "glow and trail")
+	pointer:check("Soft glow", true, function(on)
+		haloOn = on
+	end)
+	pointer:check("Trail", true, function(on)
+		trailOn = on
+	end)
+	local clearSwatch = pointer:colors("Custom color", { C.Pink, C.Lilac, C.Aqua, C.Peach, C.White }, function(color)
+		cursorTint = color
+		paintCursor()
+	end)
+	pointer:button("Match tab color", function()
+		cursorTint = nil
+		clearSwatch()
+		paintCursor()
+	end)
+
+	-- menu settings
+	local menu = prefs:branch("Menu", "key, transparency, glow", true)
+	menu:keybind("Open / hide", menuKey, function(key)
+		menuKey = key
+		hint.Text = key.Name .. " — hide"
+	end)
+	menu:slider("Window transparency", 0, 50, 0, "%", function(v)
+		winAlpha = v / 100
+		spring(win, "GroupTransparency", winAlpha, 0.2)
+	end)
+	menu:slider("Neon brightness", 0, 180, 100, "%", function(v)
+		glowPower = v / 100
+		for i, ring in ipairs(rings) do
+			spring(ring, "Transparency", ringAlpha(i), 0.25)
+		end
+	end)
+	menu:check("Background blur", true, function(on)
+		blurOn = on
+		spring(blur, "Size", (on and isOpen) and 14 or 0, 0.3)
+	end)
+	-- configs
+	local configs = prefs:branch("Configs", "pick one from the list, then load, rename or delete", true)
+	local newNameBox = configs:text("New config name", "")
+	configs:info(function()
+		return "Selected: " .. (selectedConfig or "none")
+	end)
+	configs:info(function()
+		return "Status: " .. configStatus
+	end)
+	configs:button("Create config from current settings", function()
+		saveConfig(newNameBox.Text)
+		notify(configStatus, C.Lime)
+	end)
+	configs:button("Load selected config", function()
+		loadConfig(selectedConfig)
+		notify(configStatus, C.Lime)
+	end)
+	configs:button("Rename selected to New config name", function()
+		renameConfig(selectedConfig, newNameBox.Text)
+		notify(configStatus, C.Lime)
+	end)
+	configs:button("Delete selected config", function()
+		deleteConfig(selectedConfig)
+		notify(configStatus, C.Peach)
+	end)
+	local setConfigItems = configs:itemList(CONFIG_SLOTS, function(name)
+		selectedConfig = name
+	end)
+	task.spawn(function()
+		while gui.Parent do
+			refreshConfigList()
+			if selectedConfig and not table.find(configNames, selectedConfig) then
+				selectedConfig = nil
+			end
+			setConfigItems(configNames, function(name)
+				return name == selectedConfig
+			end)
+			task.wait(1)
+		end
+	end)
+
+	-- unload sits last in Settings
+	local unloadBranch = prefs:branch("Unload", "removes the menu and every feature")
+	unloadBranch:button("Unload everything", unload)
+
+	buildFeatures(espTab, npcTab, aimTab, home)
+	openTab(home)
+end
+
+task.spawn(intro)
